@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Dict, List
 
 import pandas as pd
+import altair as alt
 import streamlit as st
 
 from core.actions import generate_candidate_actions
@@ -35,6 +36,14 @@ from core.input import (
     prefill_from_sample,
 )
 from core.recommender import generate_sustainability_report, get_ai_recommendation
+from core.scenarios import (
+    annualization_factor,
+    build_intervention_catalog,
+    period_hours,
+    recommend_interventions,
+    simulate_scenarios,
+)
+from core.solar import SolarConfig, recommended_capacity, simulate_solar, size_from_area
 from core.twin import TwinStore
 
 INTERVAL_MINUTES = 5.0
@@ -106,6 +115,9 @@ if "approved_actions" not in st.session_state:
 
 if "sustainability_report" not in st.session_state:
     st.session_state.sustainability_report = None
+
+if "savings_audit" not in st.session_state:
+    st.session_state.savings_audit = []
 
 
 @st.cache_data
@@ -442,6 +454,12 @@ waste_alerts_count = sum(1 for s in display_states.values() if s.waste_alert)
 electricity_cost = total_consumption * tariff
 excess_energy_cost = total_excess * tariff
 
+# Telemetry window and annualisation used by the savings proof and solar study.
+telemetry_hours = period_hours(df, INTERVAL_MINUTES)
+annual_factor = annualization_factor(df, INTERVAL_MINUTES)
+# Solar sizing always uses the whole building, even when the table is filtered.
+annual_consumption_kwh = float(df["energy_kwh"].sum()) * annual_factor
+
 # Header / KPI Section (Top row using st.columns(5))
 col1, col2, col3, col4, col5 = st.columns(5)
 with col1:
@@ -479,6 +497,8 @@ tab_labels = [
     "🤖 AI Recommendations",
     "📄 Sustainability Report",
     "🔮 What-If Simulation",
+    "🔁 Savings Proof",
+    "☀️ Solar & Battery",
 ]
 if data_source == "Upload dataset":
     tab_labels.insert(0, "📤 Dataset Analysis")
@@ -488,6 +508,8 @@ overview_tab = tabs[tab_offset]
 ai_tab = tabs[tab_offset + 1]
 report_tab = tabs[tab_offset + 2]
 simulation_tab = tabs[tab_offset + 3]
+proof_tab = tabs[tab_offset + 4]
+solar_tab = tabs[tab_offset + 5]
 
 # TAB 0 (upload only): automatic dataset analysis
 if data_source == "Upload dataset":
@@ -1033,3 +1055,450 @@ with simulation_tab:
         )
     else:
         st.warning(f"No twin state available for asset: {sim_asset}")
+
+
+# TAB 5: Savings Proof (baseline -> current -> optimized)
+with proof_tab:
+    st.subheader("🔁 Savings Proof: Baseline → Current → Optimized")
+    st.caption(
+        "Pick interventions and the twin re-simulates the same telemetry. Every "
+        "kWh, rupee and CO2e figure below is computed from your data — not estimated "
+        "by an LLM."
+    )
+
+    recommendations = recommend_interventions(
+        df, baselines, carbon_factor=carbon_factor, tariff=tariff,
+        interval_minutes=INTERVAL_MINUTES,
+    )
+
+    catalog = build_intervention_catalog()
+    action_options = [action.action_id for actions in catalog.values() for action in actions]
+    action_labels = {
+        action.action_id: (
+            f"{action.label} · {action.zone_type} · {action.scope_label}"
+        )
+        for actions in catalog.values()
+        for action in actions
+    }
+    default_actions = list(dict.fromkeys(
+        rec["action_id"]
+        for rec in recommendations
+        if rec["confidence"] in ("HIGH", "MEDIUM") and rec["savings_kwh"] > 0
+    ))
+
+    selected_actions = st.multiselect(
+        "Interventions to simulate",
+        options=action_options,
+        default=default_actions,
+        format_func=lambda action_id: action_labels.get(action_id, action_id),
+        key="proof_selected_actions",
+        help="Defaults are the safest primary action for each zone that shows savings.",
+    )
+
+    scenario = simulate_scenarios(
+        df,
+        baselines,
+        selected_actions,
+        carbon_factor=carbon_factor,
+        tariff=tariff,
+        interval_minutes=INTERVAL_MINUTES,
+    )
+
+    st.write("")
+    p1, p2, p3, p4, p5 = st.columns(5)
+    with p1:
+        st.metric("Current consumption", f"{scenario['current_kwh']:.2f} kWh")
+    with p2:
+        st.metric("Optimized consumption", f"{scenario['optimized_kwh']:.2f} kWh")
+    with p3:
+        st.metric(
+            "Energy saved",
+            f"{scenario['savings_kwh']:.2f} kWh",
+            delta=f"{scenario['savings_pct']:.1f}%",
+        )
+    with p4:
+        st.metric("Cost saved", f"₹{scenario['savings_cost_inr']:,.2f}")
+    with p5:
+        st.metric("CO2e avoided", f"{scenario['savings_co2e_kg']:.2f} kg")
+
+    st.caption(
+        f"Telemetry window: {scenario['period_hours']:.1f} h · "
+        f"Tariff ₹{tariff:.2f}/kWh · Carbon factor {carbon_factor:.2f} kg CO2e/kWh · "
+        f"Peak demand {scenario['peak_current_kw']:.2f} kW → "
+        f"{scenario['peak_optimized_kw']:.2f} kW "
+        f"({scenario['peak_reduction_pct']:.1f}% reduction)"
+    )
+
+    st.success(
+        f"**Verdict:** applying {len(selected_actions)} intervention(s) would cut this "
+        f"window's energy by **{scenario['savings_pct']:.1f}%** — saving "
+        f"**{scenario['savings_kwh']:.2f} kWh**, **₹{scenario['savings_cost_inr']:,.2f}** "
+        f"and **{scenario['savings_co2e_kg']:.2f} kg CO2e** versus current operation."
+    )
+
+    st.write("")
+    comparison_chart = pd.DataFrame(
+        {
+            "Scenario": ["Baseline (reference)", "Current", "Optimized"],
+            "Energy (kWh)": [
+                scenario["baseline_kwh"],
+                scenario["current_kwh"],
+                scenario["optimized_kwh"],
+            ],
+        }
+    ).set_index("Scenario")
+    st.bar_chart(comparison_chart, height=300, use_container_width=True)
+
+    zone_table = scenario["zone_table"].copy()
+    if not zone_table.empty:
+        zone_table.insert(
+            1, "Zone name", zone_table["Asset ID"].map(lambda a: name_by_asset.get(a, a))
+        )
+        zone_table = zone_table.drop(columns=["Zone"])
+    st.dataframe(
+        zone_table,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Baseline (kWh)": st.column_config.NumberColumn(format="%.2f"),
+            "Current (kWh)": st.column_config.NumberColumn(format="%.2f"),
+            "Optimized (kWh)": st.column_config.NumberColumn(format="%.2f"),
+            "Savings (kWh)": st.column_config.NumberColumn(format="%.2f"),
+            "Savings (%)": st.column_config.NumberColumn(format="%.1f%%"),
+            "Savings (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+            "CO2e Avoided (kg)": st.column_config.NumberColumn(format="%.2f"),
+        },
+    )
+
+    st.write("")
+    st.subheader("Recommended interventions (simulated)")
+    if recommendations:
+        rec_table = pd.DataFrame(
+            [
+                {
+                    "Zone": name_by_asset.get(rec["asset_id"], rec["asset_id"]),
+                    "Intervention": rec["label"],
+                    "Applies": rec["scope"],
+                    "Confidence": rec["confidence"],
+                    "Savings (kWh)": rec["savings_kwh"],
+                    "Savings (₹)": rec["savings_cost_inr"],
+                    "CO2e (kg)": rec["savings_co2e_kg"],
+                    "Payback (years)": rec["payback_years"],
+                    "Risk": rec["risk"],
+                }
+                for rec in recommendations
+            ]
+        )
+        st.dataframe(
+            rec_table,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Savings (kWh)": st.column_config.NumberColumn(format="%.2f"),
+                "Savings (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+                "CO2e (kg)": st.column_config.NumberColumn(format="%.2f"),
+                "Payback (years)": st.column_config.NumberColumn(format="%.1f"),
+            },
+        )
+        with st.expander("Why these interventions?", expanded=False):
+            for rec in recommendations:
+                st.markdown(
+                    f"**{name_by_asset.get(rec['asset_id'], rec['asset_id'])} — "
+                    f"{rec['label']}**  \n"
+                    f"{rec['explanation']}  \n"
+                    f"*Simulated saving:* {rec['savings_kwh']:.2f} kWh · "
+                    f"₹{rec['savings_cost_inr']:,.2f} · "
+                    f"{rec['savings_co2e_kg']:.2f} kg CO2e · "
+                    f"confidence **{rec['confidence']}**."
+                )
+        st.caption(
+            "A payback of 0.0 years means the intervention needs no capital "
+            "(an operational or policy change)."
+        )
+    else:
+        st.info("No interventions are available for the loaded zones.")
+
+    st.write("")
+    log_col, _ = st.columns([2, 5])
+    with log_col:
+        if st.button("✅ Log this verified scenario", key="btn_log_savings", type="primary"):
+            st.session_state.savings_audit.append(
+                {
+                    "logged_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "window_hours": round(scenario["period_hours"], 2),
+                    "interventions": "; ".join(
+                        action_labels.get(a, a) for a in selected_actions
+                    ) or "None",
+                    "savings_kwh": scenario["savings_kwh"],
+                    "savings_inr": scenario["savings_cost_inr"],
+                    "co2e_avoided_kg": scenario["savings_co2e_kg"],
+                    "peak_reduction_pct": scenario["peak_reduction_pct"],
+                }
+            )
+            st.success("Scenario saved to the audit log below.")
+
+    if st.session_state.savings_audit:
+        st.subheader("Savings audit log")
+        audit_df = pd.DataFrame(st.session_state.savings_audit)
+        st.dataframe(audit_df, use_container_width=True, hide_index=True)
+        st.download_button(
+            "⬇️ Download audit log (CSV)",
+            data=audit_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"ecotwin_savings_audit_{datetime.now():%Y%m%d_%H%M}.csv",
+            mime="text/csv",
+            key="btn_download_savings_audit",
+        )
+    else:
+        st.caption(
+            "Log a scenario to keep a timestamped record of expected savings for "
+            "the sustainability report."
+        )
+
+    st.caption(
+        "Method: each selected intervention reduces current power only in its scope "
+        "(unoccupied hours or all hours). Baseline is the configured zone baseline "
+        "while occupied and standby power while empty. Savings are for the loaded "
+        "telemetry window; payback annualises them."
+    )
+
+
+# TAB 6: Solar + Battery ROI
+with solar_tab:
+    st.subheader("☀️ Solar + Battery ROI Study")
+    st.caption(
+        "Size a rooftop array against the building's actual consumption and see the "
+        "payback before committing capital."
+    )
+    st.caption(
+        f"Annual consumption estimate: **{annual_consumption_kwh:,.0f} kWh** "
+        f"(extrapolated from {telemetry_hours:.1f} h of telemetry)."
+    )
+
+    default_area = float(sum(area_by_asset.values())) if area_by_asset else 800.0
+    s1, s2, s3, s4 = st.columns(4)
+    with s1:
+        roof_area = st.number_input(
+            "Roof area (m²)", min_value=0.0, max_value=50000.0,
+            value=default_area, step=25.0, key="solar_roof_area",
+        )
+    with s2:
+        usable_pct = st.slider(
+            "Usable roof (%)", min_value=30, max_value=100, value=75, step=5,
+            key="solar_usable_pct",
+        )
+    with s3:
+        watts_per_m2 = st.number_input(
+            "Panel density (W/m²)", min_value=100.0, max_value=300.0,
+            value=200.0, step=10.0, key="solar_watts_per_m2",
+        )
+    with s4:
+        battery_kwh = st.number_input(
+            "Battery capacity (kWh)", min_value=0.0, max_value=500.0,
+            value=10.0, step=5.0, key="solar_battery_kwh",
+        )
+
+    s5, s6, s7 = st.columns(3)
+    with s5:
+        self_ratio_pct = st.slider(
+            "Self-consumption without battery (%)", min_value=20, max_value=95,
+            value=55, step=5, key="solar_self_ratio",
+        )
+    with s6:
+        capex_per_kwp = st.number_input(
+            "Solar capex (₹/kWp)", min_value=20000.0, max_value=120000.0,
+            value=55000.0, step=1000.0, key="solar_capex_kwp",
+        )
+    with s7:
+        export_tariff = st.number_input(
+            "Export tariff (₹/kWh)", min_value=0.0, max_value=float(tariff),
+            value=float(min(3.0, tariff)), step=0.25, key="solar_export_tariff",
+        )
+
+    max_kwp = size_from_area(roof_area, usable_pct / 100.0, watts_per_m2)
+    solar_config = SolarConfig(
+        annual_consumption_kwh=annual_consumption_kwh,
+        tariff_inr_per_kwh=tariff,
+        export_tariff_inr_per_kwh=export_tariff,
+        carbon_factor_kg_per_kwh=carbon_factor,
+        capex_per_kwp_inr=capex_per_kwp,
+        battery_kwh=battery_kwh,
+        self_consumption_ratio=self_ratio_pct / 100.0,
+    )
+    suggested_kwp = recommended_capacity(solar_config, max_kwp)
+
+    if max_kwp >= 0.5:
+        capacity_kwp = st.slider(
+            "Array size (kWp)",
+            min_value=0.0,
+            max_value=float(max_kwp),
+            value=float(suggested_kwp),
+            step=0.5,
+            key="solar_capacity_slider",
+            help=f"Roof supports up to {max_kwp:.1f} kWp. Suggested size offsets 60% of annual consumption.",
+        )
+    else:
+        capacity_kwp = 0.0
+        st.info("Enter a roof area to size the array.")
+
+    solar = simulate_solar(solar_config, capacity_kwp)
+
+    st.write("")
+    r1, r2, r3, r4, r5, r6 = st.columns(6)
+    with r1:
+        st.metric("System size", f"{solar['capacity_kwp']:.1f} kWp")
+    with r2:
+        st.metric("Annual generation", f"{solar['annual_generation_kwh']:,.0f} kWh")
+    with r3:
+        st.metric("Self-consumed", f"{solar['self_consumption_pct']:.0f}%")
+    with r4:
+        st.metric("Bill savings / year", f"₹{solar['annual_bill_savings_inr']:,.0f}")
+    with r5:
+        st.metric("CO2e offset / year", f"{solar['annual_co2e_offset_kg']:,.0f} kg")
+    with r6:
+        payback_text = (
+            f"{solar['payback_years']:.1f} yrs"
+            if solar["payback_years"] is not None
+            else "n/a"
+        )
+        st.metric("Payback", payback_text)
+
+    r7, r8, r9, r10 = st.columns(4)
+    with r7:
+        st.metric("Capex", f"₹{solar['capex_inr']:,.0f}")
+    with r8:
+        st.metric("25-year NPV", f"₹{solar['npv_inr']:,.0f}")
+    with r9:
+        st.metric(
+            "IRR",
+            f"{solar['irr_pct']:.1f}%" if solar["irr_pct"] is not None else "n/a",
+        )
+    with r10:
+        st.metric(
+            "Lifetime net savings", f"₹{solar['lifetime_net_savings_inr']:,.0f}"
+        )
+
+    if solar["capacity_kwp"] > 0:
+        payback_sentence = (
+            f"pays back in about **{solar['payback_years']:.1f} years**"
+            if solar["payback_years"] is not None
+            else "has no positive payback under these assumptions"
+        )
+        st.success(
+            f"**Verdict:** a **{solar['capacity_kwp']:.1f} kWp** array "
+            f"{'with a ' + format(battery_kwh, '.0f') + ' kWh battery ' if battery_kwh > 0 else ''}"
+            f"{payback_sentence}, saves **₹{solar['annual_bill_savings_inr']:,.0f}/year** "
+            f"and avoids **{solar['annual_co2e_offset_kg']:,.0f} kg CO2e/year** "
+            f"(25-year NPV ₹{solar['npv_inr']:,.0f})."
+        )
+
+    st.write("")
+    chart_left, chart_right = st.columns(2)
+    with chart_left:
+        st.caption("Expected monthly generation (year 1)")
+        monthly_df = pd.DataFrame(solar["monthly_generation"])
+        monthly_chart = (
+            alt.Chart(monthly_df)
+            .mark_bar(color="#0f766e", cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+            .encode(
+                x=alt.X("Month:N", sort=None, title=None),
+                y=alt.Y("Generation (kWh):Q", title="kWh"),
+                tooltip=[
+                    alt.Tooltip("Month:N", title="Month"),
+                    alt.Tooltip("Generation (kWh):Q", format=",.0f"),
+                ],
+            )
+            .properties(height=300)
+        )
+        st.altair_chart(monthly_chart, use_container_width=True)
+    with chart_right:
+        st.caption("Cumulative cashflow (₹)")
+        cashflow_df = pd.DataFrame(solar["cashflow_chart"])
+        cashflow_chart = (
+            alt.Chart(cashflow_df)
+            .mark_line(color="#0f766e", point=alt.OverlayMarkDef(color="#0f766e", size=40))
+            .encode(
+                x=alt.X(
+                    "Year:Q",
+                    title="Year",
+                    axis=alt.Axis(
+                        format="d",
+                        values=list(range(0, int(solar["lifetime_years"]) + 1, 5)),
+                    ),
+                ),
+                y=alt.Y("Cumulative cashflow (₹):Q", title="Cumulative cashflow (₹)"),
+                tooltip=[
+                    alt.Tooltip("Year:Q", format="d"),
+                    alt.Tooltip("Cumulative cashflow (₹):Q", format=",.0f"),
+                ],
+            )
+            .properties(height=300)
+        )
+        zero_line = (
+            alt.Chart(pd.DataFrame({"y": [0]}))
+            .mark_rule(color="#94a3b8", strokeDash=[4, 4])
+            .encode(y="y:Q")
+        )
+        st.altair_chart(cashflow_chart + zero_line, use_container_width=True)
+
+    st.write("")
+    st.subheader("With vs without battery")
+    solar_no_battery = simulate_solar(
+        SolarConfig(
+            annual_consumption_kwh=annual_consumption_kwh,
+            tariff_inr_per_kwh=tariff,
+            export_tariff_inr_per_kwh=export_tariff,
+            carbon_factor_kg_per_kwh=carbon_factor,
+            capex_per_kwp_inr=capex_per_kwp,
+            battery_kwh=0.0,
+            self_consumption_ratio=self_ratio_pct / 100.0,
+        ),
+        capacity_kwp,
+    )
+    battery_table = pd.DataFrame(
+        [
+            {
+                "Option": "Solar only",
+                "Self-consumed (%)": solar_no_battery["self_consumption_pct"],
+                "Capex (₹)": solar_no_battery["capex_inr"],
+                "Bill savings / year (₹)": solar_no_battery["annual_bill_savings_inr"],
+                "Payback (years)": solar_no_battery["payback_years"],
+                "25-year NPV (₹)": solar_no_battery["npv_inr"],
+            },
+            {
+                "Option": f"Solar + {battery_kwh:.0f} kWh battery",
+                "Self-consumed (%)": solar["self_consumption_pct"],
+                "Capex (₹)": solar["capex_inr"],
+                "Bill savings / year (₹)": solar["annual_bill_savings_inr"],
+                "Payback (years)": solar["payback_years"],
+                "25-year NPV (₹)": solar["npv_inr"],
+            },
+        ]
+    )
+    st.dataframe(
+        battery_table,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Self-consumed (%)": st.column_config.NumberColumn(format="%.0f%%"),
+            "Capex (₹)": st.column_config.NumberColumn(format="₹%d"),
+            "Bill savings / year (₹)": st.column_config.NumberColumn(format="₹%d"),
+            "Payback (years)": st.column_config.NumberColumn(format="%.1f"),
+            "25-year NPV (₹)": st.column_config.NumberColumn(format="₹%d"),
+        },
+    )
+
+    with st.expander("Model assumptions (explainable)", expanded=False):
+        st.markdown(
+            f"""
+- **Yield:** {solar_config.specific_yield_kwh_per_kwp:,.0f} kWh per kWp per year ×
+  performance ratio {solar_config.performance_ratio:.2f}.
+- **Self-consumption:** {self_ratio_pct}% of generation is used on site without a
+  battery, capped by annual consumption. A battery shifts exports into on-site use.
+- **Economics:** ₹{capex_per_kwp:,.0f}/kWp solar capex, ₹25,000/kWh battery,
+  ₹{export_tariff:.2f}/kWh export tariff, ₹{tariff:.2f}/kWh import tariff.
+- **Lifetime:** {solar_config.lifetime_years} years, 0.5%/yr degradation,
+  3%/yr tariff escalation, 1% O&M, 8% discount rate.
+- All savings are **projected estimates** based on this transparent model.
+"""
+        )
+
